@@ -163,7 +163,7 @@ func (g *GreekClient) FetchRiskFreeInterestRate() {
 		resp, err := http.Get(fmt.Sprintf("https://api-v2.intrinio.com/indices/economic/$DTB3/data_point/level?&api_key=%s", g.apiKey))
 
 		if err != nil {
-			fmt.Printf("Unable to retrieve Risk Free Rate attempt %i", tryCount)
+			fmt.Printf("Unable to retrieve Risk Free Rate attempt %d", tryCount)
 		} else {
 			defer resp.Body.Close()
 
@@ -254,7 +254,7 @@ func (g *GreekClient) fetchBulkCompanyDividendYield() {
 		resp, err := http.Get(fmt.Sprintf("https://api-v2.intrinio.com/companies/daily_metrics?page_size=10000&api_key=%s", g.apiKey))
 
 		if err != nil {
-			fmt.Printf("Unable to retrieve Dividend Yield attempt %i", tryCount)
+			fmt.Printf("Unable to retrieve Dividend Yield attempt %d", tryCount)
 		} else {
 			defer resp.Body.Close()
 
