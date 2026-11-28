@@ -36,6 +36,15 @@ var ErrStopped = errors.New("intrinio client stopped")
 // ErrAlreadyStarted is returned by StartContext while the client is running. Stop it first.
 var ErrAlreadyStarted = errors.New("intrinio client already started")
 
+// testHookDialWatcher, when set, runs as a dial's cancellation watcher starts, so tests can delay it
+var testHookDialWatcher func()
+
+// message is one websocket message and the generation of the connection it arrived on
+type message struct {
+	gen  uint64
+	data []byte
+}
+
 const (
 	HEARTBEAT_INTERVAL       int = 20
 	MAX_OPTIONS_QUEUE_DEPTH  int = 20000
@@ -110,6 +119,8 @@ type Client struct {
 	tokenUpdateTime time.Time
 	dataMsgCount    atomic.Uint64
 	txtMsgCount     uint32
+	connGen         atomic.Uint64 // the current connection's generation, bumped by read() when a connection drops
+	workMu          sync.RWMutex  // read-held while a message is handled, so a drop can wait out its connection's last ones
 	workerCount     int
 	subscriptionsMu sync.Mutex // guards subscriptions and isClosed, and is held while queueing their joins and leaves
 	subscriptions   map[string]bool
@@ -119,7 +130,7 @@ type Client struct {
 	running         bool            // a run's goroutines are up; cleared once Stop has waited for them
 	wsConn          *websocket.Conn // the running run's newest connection, which Stop closes
 	runWg           sync.WaitGroup  // every goroutine of the running run: workers, read and write
-	readChannel     chan []byte
+	readChannel     chan message
 	writeChannel    chan []byte
 	httpClient      *http.Client
 	config          Config
@@ -138,7 +149,7 @@ func NewOptionsClient(
 	client := &Client{
 		isClosed:      true,
 		workerCount:   1,
-		readChannel:   make(chan []byte, MAX_OPTIONS_QUEUE_DEPTH),
+		readChannel:   make(chan message, MAX_OPTIONS_QUEUE_DEPTH),
 		writeChannel:  make(chan []byte, 1000),
 		subscriptions: make(map[string]bool),
 		httpClient:    http.DefaultClient,
@@ -150,11 +161,12 @@ func NewOptionsClient(
 	if onQuote != nil {
 		client.workerCount += 8
 	}
+	handle := func(data []byte) { workOnOptions(data, onTrade, onQuote, onRefresh, onUnusualActivity) }
 	client.work = func(stop <-chan struct{}) {
 		for {
 			select {
-			case data := <-client.readChannel:
-				workOnOptions(data, onTrade, onQuote, onRefresh, onUnusualActivity)
+			case msg := <-client.readChannel:
+				client.handle(msg, handle)
 			case <-stop:
 				return
 			}
@@ -179,7 +191,7 @@ func NewEquitiesClient(
 	client := &Client{
 		isClosed:      true,
 		workerCount:   2,
-		readChannel:   make(chan []byte, MAX_EQUITIES_QUEUE_DEPTH),
+		readChannel:   make(chan message, MAX_EQUITIES_QUEUE_DEPTH),
 		writeChannel:  make(chan []byte, 1000),
 		subscriptions: make(map[string]bool),
 		httpClient:    http.DefaultClient,
@@ -188,11 +200,12 @@ func NewEquitiesClient(
 	if onQuote != nil {
 		client.workerCount += 2
 	}
+	handle := func(data []byte) { workOnEquities(data, onTrade, onQuote) }
 	client.work = func(stop <-chan struct{}) {
 		for {
 			select {
-			case data := <-client.readChannel:
-				workOnEquities(data, onTrade, onQuote)
+			case msg := <-client.readChannel:
+				client.handle(msg, handle)
 			case <-stop:
 				return
 			}
@@ -206,6 +219,15 @@ func NewEquitiesClient(
 	}
 	client.composeLeaveMsg = composeEquityLeaveMsg
 	return client
+}
+
+// handle passes msg to fn unless the connection it arrived on has dropped since
+func (client *Client) handle(msg message, fn func([]byte)) {
+	client.workMu.RLock()
+	defer client.workMu.RUnlock()
+	if msg.gen == client.connGen.Load() {
+		fn(msg.data)
+	}
 }
 
 func (client *Client) trySetToken(ctx context.Context) bool {
@@ -277,11 +299,12 @@ func (client *Client) connectOnce(ctx context.Context) *websocket.Conn {
 		return nil
 	}
 	log.Println("Client - Connecting...")
-	// The websocket library applies ctx's deadline to the handshake but not its cancellation, so close the socket being
-	// dialed once ctx is done. A connection returned just as ctx is done may be closed, and the caller abandons it then.
-	// Watch ctx itself: the context the library passes in is cancelled when the dial returns, even on success.
+	// The websocket library applies ctx's deadline to the handshake but not its cancellation, so a watcher closes the
+	// socket being dialed once ctx is done. Watch ctx itself: the context the library passes in is cancelled when the
+	// dial returns, even on success.
 	dialed := make(chan struct{})
-	defer close(dialed)
+	var watcher sync.WaitGroup
+	var closedOnCancel atomic.Bool
 	dialer := websocket.Dialer{
 		ReadBufferSize:   10240,
 		WriteBufferSize:  128,
@@ -291,9 +314,15 @@ func (client *Client) connectOnce(ctx context.Context) *websocket.Conn {
 			if err != nil {
 				return nil, err
 			}
+			watcher.Add(1)
 			go func() {
+				defer watcher.Done()
+				if testHookDialWatcher != nil {
+					testHookDialWatcher()
+				}
 				select {
 				case <-ctx.Done():
+					closedOnCancel.Store(true)
 					_ = netConn.Close()
 				case <-dialed:
 				}
@@ -302,9 +331,18 @@ func (client *Client) connectOnce(ctx context.Context) *websocket.Conn {
 		},
 	}
 	conn, resp, dialErr := dialer.DialContext(ctx, client.config.getWSUrl(token), wsHeader())
+	// Retire the watcher before handing the connection on. Left running, it could first run once the caller is done
+	// with ctx and cancels it, find both channels ready and close a connection in use.
+	close(dialed)
+	watcher.Wait()
 	if dialErr != nil {
 		log.Printf("Client - Connection failure: %v\n", dialErr)
 		client.dropToken()
+		return nil
+	}
+	if closedOnCancel.Load() {
+		_ = conn.Close()
+		log.Println("Client - Connection abandoned")
 		return nil
 	}
 	log.Printf("Client - Status: %s\n", resp.Status)
@@ -446,6 +484,7 @@ func (client *Client) read(stop <-chan struct{}, conn *websocket.Conn, conns cha
 	defer client.runWg.Done()
 	var highWatermark int = cap(client.readChannel) * 9 / 10
 	var queueFull bool = false
+	gen := client.connGen.Load()
 	for {
 		msgType, data, err := conn.ReadMessage()
 		if err != nil {
@@ -455,6 +494,11 @@ func (client *Client) read(stop <-chan struct{}, conn *websocket.Conn, conns cha
 			if isStopped(stop) {
 				return
 			}
+			// The workers skip what is still queued from the dropped connection from now on. Wait out the messages they
+			// are handling, so no callback after onDisconnect carries data from that connection.
+			gen = client.connGen.Add(1)
+			client.workMu.Lock()
+			client.workMu.Unlock()
 			if client.onDisconnect != nil {
 				client.onDisconnect()
 			}
@@ -470,7 +514,7 @@ func (client *Client) read(stop <-chan struct{}, conn *websocket.Conn, conns cha
 		} else if msgType == websocket.BinaryMessage {
 			client.dataMsgCount.Add(1)
 			select {
-			case client.readChannel <- data:
+			case client.readChannel <- message{gen: gen, data: data}:
 				if queueFull && len(client.readChannel) < highWatermark {
 					queueFull = false
 					log.Println("Client - read channel draining")
@@ -558,7 +602,9 @@ func (client *Client) StartContext(ctx context.Context) error {
 }
 
 // OnDisconnect sets a function the client calls, on its read goroutine, whenever the connection drops before it
-// reconnects. Set it before starting the client.
+// reconnects. It runs once every callback for a message from the dropped connection has returned, and the messages
+// still queued from it are dropped, so no callback after it carries data from that connection. Set it before starting
+// the client.
 func (client *Client) OnDisconnect(fn func()) {
 	client.onDisconnect = fn
 }

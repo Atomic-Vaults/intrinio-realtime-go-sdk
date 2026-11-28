@@ -612,3 +612,89 @@ func TestLaterStartReplacesOneStillConnecting(t *testing.T) {
 		t.Fatalf("dials = %d, want 2", dials)
 	}
 }
+
+// A dial's cancellation watcher that first ran after the dial returned could see the caller's finished context as well
+// as the finished dial, pick the context and close a connection in use.
+func TestALateDialWatcherLeavesTheConnectionOpen(t *testing.T) {
+	withoutBackoff(t)
+	testHookDialWatcher = func() { time.Sleep(50 * time.Millisecond) }
+	t.Cleanup(func() { testHookDialWatcher = nil })
+	s := newFakeServer(t)
+	disconnects := atomic.Int32{}
+	quotes := make(chan EquityQuote, 1)
+	client := NewEquitiesClient(s.config(), nil, func(q EquityQuote) { quotes <- q })
+	client.OnDisconnect(func() { disconnects.Add(1) })
+
+	for i := 0; i < 10; i++ {
+		client.Start()
+		client.JoinMany([]string{"AMD"})
+		receiveJoin(t, s)
+		time.Sleep(100 * time.Millisecond) // past the delayed watcher
+		s.send(t, quoteMessage(BID, "AMD", 200.5, time.Now()))
+		select {
+		case <-quotes:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("start %d: quote not handled", i)
+		}
+		client.Stop()
+	}
+	if n := disconnects.Load(); n != 0 {
+		t.Fatalf("disconnects = %d, want 0", n)
+	}
+}
+
+// OnDisconnect lets the caller forget what a connection told it, which only works if nothing from that connection
+// is handled after it: neither a message a worker is still handling nor one still queued.
+func TestOnDisconnectFollowsEveryCallbackOfTheDroppedConnection(t *testing.T) {
+	withoutBackoff(t)
+	reconnectDelay = time.Hour // keep the client disconnected
+	s := newFakeServer(t)
+	var mu sync.Mutex
+	var events []string
+	record := func(event string) {
+		mu.Lock()
+		events = append(events, event)
+		mu.Unlock()
+	}
+	held := make(chan struct{}, 100)
+	release := make(chan struct{})
+	client := NewEquitiesClient(s.config(), nil, func(q EquityQuote) {
+		if q.Price < 100 { // every worker gets one of these and holds it
+			held <- struct{}{}
+			<-release
+		}
+		record(fmt.Sprintf("quote %v", q.Price))
+	})
+	client.OnDisconnect(func() { record("disconnect") })
+	client.Start()
+	client.JoinMany([]string{"AMD"})
+	receiveJoin(t, s)
+
+	for i := 0; i < client.workerCount; i++ {
+		s.send(t, quoteMessage(BID, "AMD", float32(i+1), time.Now()))
+	}
+	for i := 0; i < client.workerCount; i++ {
+		select {
+		case <-held:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("workers holding = %d, want %d", i, client.workerCount)
+		}
+	}
+	s.send(t, quoteMessage(BID, "AMD", 100, time.Now())) // queued behind the held ones
+	s.dropLatest()
+	time.Sleep(200 * time.Millisecond) // the client sees the drop while the workers are busy
+	close(release)
+	waitFor(t, "the disconnect", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(events) > 0 && events[len(events)-1] == "disconnect"
+	})
+	time.Sleep(100 * time.Millisecond)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(events) != client.workerCount+1 || events[len(events)-1] != "disconnect" {
+		t.Fatalf("events = %v, want the %d held quotes and then the disconnect, without quote 100", events, client.workerCount)
+	}
+	client.Stop()
+}
