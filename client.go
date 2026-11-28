@@ -5,10 +5,11 @@ import (
 	"errors"
 	"io"
 	"log"
+	"net"
 	"net/http"
-	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -21,8 +22,19 @@ var reconnectDelay = 10 * time.Second
 // stopGracePeriod is how long Stop waits for the server to close the socket after the close message before closing it
 var stopGracePeriod = 5 * time.Second
 
-// ErrStopped is returned by StartContext when Stop is called before the client connects
+// attemptTimeout bounds one authorization or one dial, so a server that takes the connection and then stalls cannot
+// hold a start or a reconnect
+var attemptTimeout = 30 * time.Second
+
+// writeTimeout bounds one websocket write; a write that times out closes the connection, which the client then replaces
+var writeTimeout = 10 * time.Second
+
+// ErrStopped is returned by StartContext when Stop is called before the client connects, or when a later StartContext
+// replaces one that is still connecting
 var ErrStopped = errors.New("intrinio client stopped")
+
+// ErrAlreadyStarted is returned by StartContext while the client is running. Stop it first.
+var ErrAlreadyStarted = errors.New("intrinio client already started")
 
 const (
 	HEARTBEAT_INTERVAL       int = 20
@@ -41,10 +53,8 @@ func min(a, b int) int {
 // including before the first attempt. It reports whether fn succeeded.
 func doBackoff(fn func() bool, stop <-chan struct{}) bool {
 	for i := 0; ; i = min(i+1, len(selfHealBackoffs)-1) {
-		select {
-		case <-stop:
+		if isStopped(stop) {
 			return false
-		default:
 		}
 		if fn() {
 			return true
@@ -67,23 +77,51 @@ func sleepOrStop(d time.Duration, stop <-chan struct{}) bool {
 	}
 }
 
+func isStopped(stop <-chan struct{}) bool {
+	select {
+	case <-stop:
+		return true
+	default:
+		return false
+	}
+}
+
+// stopContext returns a context that is cancelled once stop is closed, so an authorization or a dial in flight gives up
+// with the run
+func stopContext(stop <-chan struct{}) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		select {
+		case <-stop:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, cancel
+}
+
+// A Client runs at most one run at a time: the workers, one reader and one writer, from StartContext until Stop. Each
+// connection belongs to the run that dialed it. The reader reads it, hands each replacement to the writer, and closes it
+// when a read fails; the writer is the only goroutine that writes to it, and joins every subscription on it before
+// anything else, so no connection is shared and a connection a run gave up on is never published.
 type Client struct {
+	tokenMu         sync.Mutex // guards token and tokenUpdateTime, which every connection attempt reads
 	token           string
 	tokenUpdateTime time.Time
-	dataMsgCount    uint64
+	dataMsgCount    atomic.Uint64
 	txtMsgCount     uint32
 	workerCount     int
+	subscriptionsMu sync.Mutex // guards subscriptions and isClosed, and is held while queueing their joins and leaves
 	subscriptions   map[string]bool
-	subscriptionsMu sync.Mutex // shared by the caller's joins and leaves and the reconnect's rejoin; also guards isClosed changes
-	isClosed        bool
-	lifecycleMu     sync.Mutex     // guards stop and adding to runWg
-	stop            chan struct{}  // the running run's stop signal, closed by Stop
-	runWg           sync.WaitGroup // every goroutine of the running run: workers, read, write and reconnect
+	isClosed        bool            // no connection takes messages: joins and leaves only change subscriptions, and the next connection joins them all
+	lifecycleMu     sync.Mutex      // guards stop, running and wsConn, and adding to runWg
+	stop            chan struct{}   // the connecting start's or the running run's stop signal, closed by Stop or a later start
+	running         bool            // a run's goroutines are up; cleared once Stop has waited for them
+	wsConn          *websocket.Conn // the running run's newest connection, which Stop closes
+	runWg           sync.WaitGroup  // every goroutine of the running run: workers, read and write
 	readChannel     chan []byte
 	writeChannel    chan []byte
 	httpClient      *http.Client
-	wsConn          *websocket.Conn
-	heartbeat       *time.Ticker
 	config          Config
 	work            func(stop <-chan struct{})
 	onDisconnect    func()
@@ -170,10 +208,11 @@ func NewEquitiesClient(
 	return client
 }
 
-func (client *Client) trySetToken() bool {
+func (client *Client) trySetToken(ctx context.Context) bool {
 	log.Print("Client - Authorizing...")
-	authUrl := client.config.getAuthUrl()
-	req, httpNewReqErr := http.NewRequest("GET", authUrl, nil)
+	ctx, cancel := context.WithTimeout(ctx, attemptTimeout)
+	defer cancel()
+	req, httpNewReqErr := http.NewRequestWithContext(ctx, "GET", client.config.getAuthUrl(), nil)
 	if httpNewReqErr != nil {
 		log.Printf("Client - Authorization Failure: %v\n", httpNewReqErr)
 		return false
@@ -184,29 +223,45 @@ func (client *Client) trySetToken() bool {
 		log.Printf("Client - Authorization Failure: %v\n", httpDoErr)
 		return false
 	}
+	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
 		log.Printf("Client - Authorization Failure: %v\n", resp.Status)
 		return false
 	}
-	defer resp.Body.Close()
 	body, readErr := io.ReadAll(resp.Body)
 	if readErr != nil {
 		log.Printf("Client - Authorization Failure: %v\n", readErr)
 		return false
 	}
+	client.tokenMu.Lock()
 	client.token = string(body)
 	client.tokenUpdateTime = time.Now()
+	client.tokenMu.Unlock()
 	log.Print("Client - Authorization successful")
 	return true
 }
 
-// getToken returns the cached token, authorizing again (with backoff) once it is a day old. It reports false if stop
-// is closed before that succeeds.
-func (client *Client) getToken(stop <-chan struct{}) (string, bool) {
-	if time.Since(client.tokenUpdateTime) < (24 * time.Hour) {
-		return client.token, true
+// freshToken returns the cached token, authorizing first once it is a day old or was dropped after a failed dial
+func (client *Client) freshToken(ctx context.Context) (string, bool) {
+	client.tokenMu.Lock()
+	token, fresh := client.token, time.Since(client.tokenUpdateTime) < (24*time.Hour)
+	client.tokenMu.Unlock()
+	if fresh {
+		return token, true
 	}
-	return client.token, doBackoff(client.trySetToken, stop)
+	if !client.trySetToken(ctx) {
+		return "", false
+	}
+	client.tokenMu.Lock()
+	defer client.tokenMu.Unlock()
+	return client.token, true
+}
+
+// dropToken makes the next attempt authorize again, since a rejected dial may mean a rejected token
+func (client *Client) dropToken() {
+	client.tokenMu.Lock()
+	client.tokenUpdateTime = time.Time{}
+	client.tokenMu.Unlock()
 }
 
 // wsHeader selects the message format the parsers expect, on the first connection and every reconnection alike
@@ -214,148 +269,206 @@ func wsHeader() map[string][]string {
 	return map[string][]string{"UseNewEquitiesFormat": {"v2"}, "Client-Information": {"IntrinioRealtimeOptionsGoSDKv3.1"}}
 }
 
-func (client *Client) initWebSocket(token string) bool {
-	log.Println("Client - Connecting...")
-	wsUrl := client.config.getWSUrl(token)
-	dialer := websocket.Dialer{
-		ReadBufferSize:  10240,
-		WriteBufferSize: 128,
+// connectOnce authorizes if needed and dials once. The connection it returns belongs to the caller, which publishes it
+// or closes it.
+func (client *Client) connectOnce(ctx context.Context) *websocket.Conn {
+	token, authorized := client.freshToken(ctx)
+	if !authorized {
+		return nil
 	}
-	conn, resp, dialErr := dialer.Dial(wsUrl, wsHeader())
+	log.Println("Client - Connecting...")
+	// The websocket library applies ctx's deadline to the handshake but not its cancellation, so close the socket being
+	// dialed once ctx is done. A connection returned just as ctx is done may be closed, and the caller abandons it then.
+	// Watch ctx itself: the context the library passes in is cancelled when the dial returns, even on success.
+	dialed := make(chan struct{})
+	defer close(dialed)
+	dialer := websocket.Dialer{
+		ReadBufferSize:   10240,
+		WriteBufferSize:  128,
+		HandshakeTimeout: attemptTimeout,
+		NetDialContext: func(dialCtx context.Context, network, addr string) (net.Conn, error) {
+			netConn, err := (&net.Dialer{}).DialContext(dialCtx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			go func() {
+				select {
+				case <-ctx.Done():
+					_ = netConn.Close()
+				case <-dialed:
+				}
+			}()
+			return netConn, nil
+		},
+	}
+	conn, resp, dialErr := dialer.DialContext(ctx, client.config.getWSUrl(token), wsHeader())
 	if dialErr != nil {
 		log.Printf("Client - Connection failure: %v\n", dialErr)
-		return false
+		client.dropToken()
+		return nil
 	}
 	log.Printf("Client - Status: %s\n", resp.Status)
-	client.wsConn = conn
-	if reflect.ValueOf(client.heartbeat).IsZero() {
-		//log.Println("Client - Starting heartbeat")
-		client.heartbeat = time.NewTicker(20 * time.Second)
-	}
-	return true
+	return conn
 }
 
-// markOpen queues joins for the subscriptions that the closed connection did not carry and lets new joins through.
-// Holding subscriptionsMu across both keeps a concurrent join from being skipped by both.
-func (client *Client) markOpen() {
+// markClosed stops joins and leaves from being queued until the next connection is open
+func (client *Client) markClosed() {
 	client.subscriptionsMu.Lock()
-	defer client.subscriptionsMu.Unlock()
+	client.isClosed = true
+	client.subscriptionsMu.Unlock()
+}
+
+// open joins every subscription on a new connection, then lets joins and leaves through to it. It runs on the writer
+// before the writer sends anything else on conn, so a join or leave queued once it returns follows the joins. What is
+// still queued was meant for the dropped connection: its joins are among the subscriptions and its leaves are moot.
+// The joins are written directly rather than queued, so any number of subscriptions fits.
+func (client *Client) open(conn *websocket.Conn) bool {
+	client.subscriptionsMu.Lock()
+	for drained := false; !drained; {
+		select {
+		case <-client.writeChannel:
+		default:
+			drained = true
+		}
+	}
+	joins := make([][]byte, 0, len(client.subscriptions))
 	for key := range client.subscriptions {
-		client.writeChannel <- client.composeJoinMsg(key)
+		joins = append(joins, client.composeJoinMsg(key))
 	}
 	client.isClosed = false
-}
+	client.subscriptionsMu.Unlock()
 
-func (client *Client) tryResetWebSocket() bool {
-	wsUrl := client.config.getWSUrl(client.token)
-	dialer := websocket.Dialer{
-		ReadBufferSize:  10240,
-		WriteBufferSize: 128,
+	if len(joins) > 0 {
+		log.Printf("Client - Joining %d channels", len(joins))
 	}
-	conn, resp, dialErr := dialer.Dial(wsUrl, wsHeader())
-	if dialErr != nil {
-		log.Printf("Client - Reconnection failure: %v\n", dialErr)
-		return false
+	for _, join := range joins {
+		if !client.send(conn, join) {
+			return false
+		}
 	}
-	log.Printf("Client - Status: %s\n", resp.Status)
-	client.wsConn = conn
-	log.Printf("Client - Rejoining")
-	client.markOpen()
 	return true
 }
 
-// reconnect redials until it succeeds, then closes reconnected; it gives up once the run is stopped
-func (client *Client) reconnect(stop <-chan struct{}, reconnected chan<- struct{}) {
-	defer client.runWg.Done()
-	client.wsConn.Close()
-	if !sleepOrStop(reconnectDelay, stop) {
-		return
-	}
-	if doBackoff(func() bool {
-		log.Println("Client - Reconnecting...")
-		if time.Since(client.tokenUpdateTime) >= (24*time.Hour) && !client.trySetToken() {
-			return false
-		}
-		if client.tryResetWebSocket() {
-			return true
-		}
-		client.tokenUpdateTime = time.Time{} // the token may have been rejected, authorize again before the next dial
+// send writes one message on conn. A failed write closes conn, so the reader sees the failure and reconnects.
+func (client *Client) send(conn *websocket.Conn, data []byte) bool {
+	_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+	if err := conn.WriteMessage(websocket.BinaryMessage, data); err != nil {
+		log.Printf("Client - Write failure: %v\n", err)
+		_ = conn.Close()
 		return false
-	}, stop) {
-		close(reconnected)
 	}
+	return true
 }
 
-func (client *Client) write(stop <-chan struct{}) {
+// reconnect redials after reconnectDelay until it is connected and returns the new connection, or nil once stopped
+func (client *Client) reconnect(stop <-chan struct{}) *websocket.Conn {
+	if !sleepOrStop(reconnectDelay, stop) {
+		return nil
+	}
+	ctx, cancel := stopContext(stop)
+	defer cancel()
+	var conn *websocket.Conn
+	doBackoff(func() bool {
+		log.Println("Client - Reconnecting...")
+		conn = client.connectOnce(ctx)
+		return conn != nil
+	}, stop)
+	if conn == nil {
+		return nil
+	}
+	client.lifecycleMu.Lock()
+	defer client.lifecycleMu.Unlock()
+	if isStopped(stop) {
+		_ = conn.Close() // stopped while dialing, so it is not published for Stop to close
+		return nil
+	}
+	client.wsConn = conn
+	return conn
+}
+
+// write is the only goroutine that writes to the run's connections. conns delivers each connection to it.
+func (client *Client) write(stop <-chan struct{}, conns <-chan *websocket.Conn) {
 	defer client.runWg.Done()
+	heartbeat := time.NewTicker(time.Duration(HEARTBEAT_INTERVAL) * time.Second)
+	defer heartbeat.Stop()
+	// nil until a connection is open and again once a write to it fails: what is dequeued meanwhile was meant for that
+	// connection, and the next one joins the subscriptions anyway
+	var conn *websocket.Conn
 	for {
 		select {
 		case <-stop:
-			client.drainWrites()
-			time.Sleep(500 * time.Millisecond)
-			log.Println("Client - Sending close message")
-			client.wsConn.WriteControl(
-				websocket.CloseMessage,
-				websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""),
-				time.Now().Add(time.Second*2))
+			if conn != nil {
+				client.closeConn(conn)
+			}
 			return
-		default:
-		}
-		if client.isClosed {
-			sleepOrStop(time.Second, stop)
-			continue
-		}
-		select {
-		case <-client.heartbeat.C:
-			client.wsConn.WriteMessage(websocket.BinaryMessage, []byte{})
+		case next := <-conns:
+			conn = nil
+			if client.open(next) {
+				conn = next
+			}
+		case <-heartbeat.C:
+			if conn != nil && !client.send(conn, []byte{}) {
+				conn = nil
+			}
 			client.LogStats()
 		case data := <-client.writeChannel:
-			client.wsConn.WriteMessage(websocket.BinaryMessage, data)
-		case <-stop:
+			if conn != nil && !client.send(conn, data) {
+				conn = nil
+			}
 		}
 	}
 }
 
-// drainWrites sends the queued messages (e.g. the leaves of a Stop) on a best effort basis
-func (client *Client) drainWrites() {
-	for {
+// closeConn sends what Stop queued (its leaves) and then the close message; the server answers by closing the socket,
+// which ends read()
+func (client *Client) closeConn(conn *websocket.Conn) {
+	for drained := false; !drained; {
 		select {
 		case data := <-client.writeChannel:
-			client.wsConn.WriteMessage(websocket.BinaryMessage, data)
+			if !client.send(conn, data) {
+				return
+			}
 		default:
-			return
+			drained = true
 		}
 	}
+	time.Sleep(500 * time.Millisecond)
+	log.Println("Client - Sending close message")
+	_ = conn.WriteControl(
+		websocket.CloseMessage,
+		websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""),
+		time.Now().Add(time.Second*2))
 }
 
-func (client *Client) read(stop <-chan struct{}) {
+// read is the only goroutine that reads the run's connections. When a read fails it closes the connection, reconnects
+// and hands the new connection to the writer.
+func (client *Client) read(stop <-chan struct{}, conn *websocket.Conn, conns chan<- *websocket.Conn) {
 	defer client.runWg.Done()
 	var highWatermark int = cap(client.readChannel) * 9 / 10
 	var queueFull bool = false
 	for {
-		msgType, data, err := client.wsConn.ReadMessage()
+		msgType, data, err := conn.ReadMessage()
 		if err != nil {
-			client.isClosed = true
+			client.markClosed()
+			_ = conn.Close()
 			log.Printf("Client - Received message '%v'\n", err)
-			select {
-			case <-stop:
+			if isStopped(stop) {
 				return
-			default:
 			}
 			if client.onDisconnect != nil {
 				client.onDisconnect()
 			}
-			reconnected := make(chan struct{})
-			client.runWg.Add(1) // counted while read itself is, so a concurrent Stop still waits for it
-			go client.reconnect(stop, reconnected)
+			if conn = client.reconnect(stop); conn == nil {
+				return
+			}
 			select {
-			case <-reconnected:
-				log.Println("Client - Reconnected")
+			case conns <- conn:
 			case <-stop:
 				return
 			}
+			log.Println("Client - Reconnected")
 		} else if msgType == websocket.BinaryMessage {
-			client.dataMsgCount++
+			client.dataMsgCount.Add(1)
 			select {
 			case client.readChannel <- data:
 				if queueFull && len(client.readChannel) < highWatermark {
@@ -381,49 +494,44 @@ func (client *Client) Start() {
 }
 
 // StartContext connects and starts streaming, retrying with the self-heal backoff until it is connected. If ctx is done
-// or Stop is called first it gives up and returns ctx's error or ErrStopped, and the client is not running.
+// or Stop is called first it gives up, aborting an authorization or a dial in flight, and returns ctx's error or
+// ErrStopped; the client is not running then. A later StartContext replaces one that is still connecting, which returns
+// ErrStopped. While the client is running it returns ErrAlreadyStarted.
 func (client *Client) StartContext(ctx context.Context) error {
 	client.lifecycleMu.Lock()
+	if client.running {
+		client.lifecycleMu.Unlock()
+		return ErrAlreadyStarted
+	}
+	if client.stop != nil {
+		close(client.stop)
+	}
 	stop := make(chan struct{})
 	client.stop = stop
 	client.lifecycleMu.Unlock()
 
-	connectStop := make(chan struct{})
-	connected := make(chan struct{})
+	connectCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	go func() {
 		select {
-		case <-ctx.Done():
 		case <-stop:
-		case <-connected:
-			return
+			cancel()
+		case <-connectCtx.Done():
 		}
-		close(connectStop)
 	}()
 	// Keep dialing until connected: read() and write() need a connection, and reading from a client that never
 	// connected dereferences a nil one in its own goroutine, which no caller can recover and crashes the process.
-	ok := doBackoff(func() bool {
-		token, authorized := client.getToken(connectStop)
-		if !authorized {
-			return false
-		}
-		if client.initWebSocket(token) {
-			return true
-		}
-		client.tokenUpdateTime = time.Time{} // the token may have been rejected, authorize again before the next dial
-		return false
-	}, connectStop)
-	close(connected)
+	var conn *websocket.Conn
+	doBackoff(func() bool {
+		conn = client.connectOnce(connectCtx)
+		return conn != nil
+	}, connectCtx.Done())
 
 	client.lifecycleMu.Lock()
 	defer client.lifecycleMu.Unlock()
-	select {
-	case <-stop:
-		ok = false
-	default:
-	}
-	if !ok || ctx.Err() != nil {
-		if ok {
-			client.wsConn.Close() // connected just as the start was abandoned
+	if conn == nil || client.stop != stop || ctx.Err() != nil {
+		if conn != nil {
+			_ = conn.Close() // connected just as the start was abandoned
 		}
 		if client.stop == stop {
 			client.stop = nil
@@ -433,7 +541,10 @@ func (client *Client) StartContext(ctx context.Context) error {
 		}
 		return ErrStopped
 	}
-	client.markOpen()
+	client.running = true
+	client.wsConn = conn
+	conns := make(chan *websocket.Conn, 1)
+	conns <- conn
 	client.runWg.Add(client.workerCount + 2)
 	for w := 0; w < client.workerCount; w++ {
 		go func() {
@@ -441,8 +552,8 @@ func (client *Client) StartContext(ctx context.Context) error {
 			client.work(stop)
 		}()
 	}
-	go client.read(stop)
-	go client.write(stop)
+	go client.read(stop, conn, conns)
+	go client.write(stop, conns)
 	return nil
 }
 
@@ -495,11 +606,15 @@ func (client *Client) JoinLobby() {
 	}
 }
 
+// LeaveAll unsubscribes from everything. While the connection is down there is nothing to send: the next connection
+// only joins what is still subscribed.
 func (client *Client) LeaveAll() {
 	client.subscriptionsMu.Lock()
 	defer client.subscriptionsMu.Unlock()
 	for key := range client.subscriptions {
-		client.writeChannel <- client.composeLeaveMsg(key)
+		if !client.isClosed {
+			client.writeChannel <- client.composeLeaveMsg(key)
+		}
 		delete(client.subscriptions, key)
 	}
 }
@@ -510,7 +625,9 @@ func (client *Client) Leave(symbol string) {
 		client.subscriptionsMu.Lock()
 		defer client.subscriptionsMu.Unlock()
 		if client.subscriptions[symbol] {
-			client.writeChannel <- client.composeLeaveMsg(symbol)
+			if !client.isClosed {
+				client.writeChannel <- client.composeLeaveMsg(symbol)
+			}
 			delete(client.subscriptions, symbol)
 		}
 	}
@@ -526,7 +643,9 @@ func (client *Client) LeaveLobby(composeLeave func(string)) {
 	client.subscriptionsMu.Lock()
 	defer client.subscriptionsMu.Unlock()
 	if client.subscriptions["$FIREHOSE"] {
-		client.writeChannel <- client.composeLeaveMsg("$FIREHOSE")
+		if !client.isClosed {
+			client.writeChannel <- client.composeLeaveMsg("$FIREHOSE")
+		}
 		delete(client.subscriptions, "$FIREHOSE")
 	}
 }
@@ -553,13 +672,15 @@ func (client *Client) Stop() {
 	select {
 	case <-stopped:
 	case <-time.After(stopGracePeriod):
-		client.wsConn.Close()
+		client.closeNewestConn()
 		<-stopped
 	}
-	if client.wsConn != nil {
-		client.wsConn.Close()
-	}
-	client.isClosed = true
+	client.closeNewestConn()
+	client.lifecycleMu.Lock()
+	client.wsConn = nil
+	client.running = false
+	client.lifecycleMu.Unlock()
+	client.markClosed()
 	// drop what the stopped run left queued so a later Start neither delivers stale messages nor sends stale leaves
 	for {
 		select {
@@ -573,6 +694,15 @@ func (client *Client) Stop() {
 	}
 }
 
+// closeNewestConn closes the running run's newest connection; read() closes the ones before it
+func (client *Client) closeNewestConn() {
+	client.lifecycleMu.Lock()
+	defer client.lifecycleMu.Unlock()
+	if client.wsConn != nil {
+		_ = client.wsConn.Close()
+	}
+}
+
 func (client *Client) LogStats() {
-	log.Printf("Client - Data Message Count: %d, Queue Depth: %d", client.dataMsgCount, len(client.readChannel))
+	log.Printf("Client - Data Message Count: %d, Queue Depth: %d", client.dataMsgCount.Load(), len(client.readChannel))
 }

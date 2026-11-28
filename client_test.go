@@ -18,22 +18,33 @@ import (
 )
 
 // fakeServer is a MANUAL provider endpoint: it authorizes every key, rejects the first rejectDials websocket
-// upgrades, records the channels clients join and can drop connections or push messages to them.
+// upgrades, can hold the next upgrade until released, tracks the channels each connection has joined and can drop
+// connections or push messages to them.
 type fakeServer struct {
 	*httptest.Server
 	rejectDials atomic.Int32
+	holdNext    atomic.Bool
+	held        chan struct{} // closed once an upgrade is being held
+	release     chan struct{} // closed by releaseHeld to let the held upgrade through
+	releaseOnce sync.Once
 	dials       atomic.Int32
 	tokens      atomic.Int32
 	open        atomic.Int32
 	mu          sync.Mutex
 	headers     []http.Header
 	conns       []*websocket.Conn
+	channels    map[*websocket.Conn]map[string]bool
 	joins       chan string
 }
 
 func newFakeServer(t *testing.T) *fakeServer {
 	t.Helper()
-	s := &fakeServer{joins: make(chan string, 1000)}
+	s := &fakeServer{
+		held:     make(chan struct{}),
+		release:  make(chan struct{}),
+		channels: map[*websocket.Conn]map[string]bool{},
+		joins:    make(chan string, 100000),
+	}
 	upgrader := websocket.Upgrader{}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/auth", func(w http.ResponseWriter, r *http.Request) {
@@ -45,6 +56,10 @@ func newFakeServer(t *testing.T) *fakeServer {
 			http.Error(w, "unavailable", http.StatusServiceUnavailable)
 			return
 		}
+		if s.holdNext.CompareAndSwap(true, false) {
+			close(s.held)
+			<-s.release
+		}
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
 			return
@@ -52,6 +67,7 @@ func newFakeServer(t *testing.T) *fakeServer {
 		s.mu.Lock()
 		s.headers = append(s.headers, r.Header.Clone())
 		s.conns = append(s.conns, conn)
+		s.channels[conn] = map[string]bool{}
 		s.mu.Unlock()
 		s.open.Add(1)
 		defer s.open.Add(-1)
@@ -61,18 +77,63 @@ func newFakeServer(t *testing.T) *fakeServer {
 			if err != nil {
 				return
 			}
-			if len(data) > 2 && data[0] == 74 {
+			switch {
+			case len(data) > 2 && data[0] == 'J':
+				s.track(conn, string(data[2:]), true)
 				s.joins <- string(data[2:])
+			case len(data) > 1 && data[0] == 'L':
+				s.track(conn, string(data[1:]), false)
 			}
 		}
 	})
 	s.Server = httptest.NewServer(mux)
 	t.Cleanup(s.Close)
+	t.Cleanup(s.releaseHeld) // before Close, which waits for a held upgrade
 	return s
+}
+
+func (s *fakeServer) releaseHeld() {
+	s.releaseOnce.Do(func() { close(s.release) })
 }
 
 func (s *fakeServer) config() Config {
 	return Config{ApiKey: "key", Provider: MANUAL, IPAddress: strings.TrimPrefix(s.URL, "http://")}
+}
+
+func (s *fakeServer) track(conn *websocket.Conn, channel string, joined bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if joined {
+		s.channels[conn][channel] = true
+	} else {
+		delete(s.channels[conn], channel)
+	}
+}
+
+// latestChannels is what the latest connection has joined and not left
+func (s *fakeServer) latestChannels() map[string]bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.conns) == 0 {
+		return nil
+	}
+	channels := map[string]bool{}
+	for channel := range s.channels[s.conns[len(s.conns)-1]] {
+		channels[channel] = true
+	}
+	return channels
+}
+
+// connCarrying is the latest connection that has joined channel
+func (s *fakeServer) connCarrying(channel string) *websocket.Conn {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := len(s.conns) - 1; i >= 0; i-- {
+		if s.channels[s.conns[i]][channel] {
+			return s.conns[i]
+		}
+	}
+	return nil
 }
 
 func (s *fakeServer) connectedHeaders() []http.Header {
@@ -379,19 +440,16 @@ func TestMalformedMessagesAreDropped(t *testing.T) {
 	client.Stop()
 }
 
-// Unsynchronized, the subscriptions map made the runtime abort with "concurrent map read and map write". The client's
-// wsConn field is still shared without synchronization, so -race reports that, not the map.
+// Unsynchronized, the subscriptions map made the runtime abort with "concurrent map read and map write", and the reader,
+// the writer and a reconnect shared the connection field. Joins and leaves racing reconnects must also leave the server
+// carrying exactly the subscriptions: a leave sent before a replayed join of the same channel would leave it joined.
 func TestSubscriptionsAreSafeForConcurrentUse(t *testing.T) {
 	withoutBackoff(t)
 	s := newFakeServer(t)
 	client := NewEquitiesClient(s.config(), nil, func(EquityQuote) {})
 	client.Start()
-	go func() { // keep draining joins so the writer never backs up
-		for range s.joins {
-		}
-	}()
 
-	// the caller joins and leaves while a reconnect rejoins the subscriptions
+	// the caller joins and leaves while the server keeps dropping the connection
 	var wg sync.WaitGroup
 	for g := 0; g < 4; g++ {
 		wg.Add(1)
@@ -412,8 +470,145 @@ func TestSubscriptionsAreSafeForConcurrentUse(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for i := 0; i < 20; i++ {
-			client.tryResetWebSocket()
+			s.dropLatest()
+			time.Sleep(5 * time.Millisecond)
 		}
 	}()
 	wg.Wait()
+
+	client.subscriptionsMu.Lock()
+	want := map[string]bool{}
+	for channel := range client.subscriptions {
+		want[channel] = true
+	}
+	client.subscriptionsMu.Unlock()
+	waitFor(t, "the server to carry exactly the subscriptions", func() bool {
+		got := s.latestChannels()
+		if len(got) != len(want) {
+			return false
+		}
+		for channel := range want {
+			if !got[channel] {
+				return false
+			}
+		}
+		return true
+	})
+	client.Stop()
+	waitFor(t, "every connection to close", func() bool { return s.open.Load() == 0 })
+}
+
+// Joining the subscriptions on a new connection went through the 1,000 message write queue, before the writer was
+// running at startup and while it was paused on a reconnect, so 1,001 subscriptions hung the client.
+func TestSubscriptionsBeyondTheWriteQueueAreJoined(t *testing.T) {
+	withoutBackoff(t)
+	s := newFakeServer(t)
+	client := NewEquitiesClient(s.config(), nil, func(EquityQuote) {})
+	symbols := make([]string, 2500)
+	for i := range symbols {
+		symbols[i] = fmt.Sprintf("S%d", i)
+	}
+	client.JoinMany(symbols)
+
+	started := make(chan struct{})
+	go func() {
+		client.Start()
+		close(started)
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Start hung with more subscriptions than the write queue holds")
+	}
+	waitFor(t, "every join", func() bool { return len(s.latestChannels()) == len(symbols) })
+
+	s.dropLatest()
+	waitFor(t, "every rejoin", func() bool { return s.dials.Load() == 2 && len(s.latestChannels()) == len(symbols) })
+	client.Stop()
+	waitFor(t, "every connection to close", func() bool { return s.open.Load() == 0 })
+}
+
+// A start abandoned during a handshake that never finished used to keep waiting on it, and when it finished late it
+// replaced the newer run's connection, so that run lost quotes and a connection stayed open after Stop.
+func TestCancelledStartAbandonsAStalledHandshake(t *testing.T) {
+	withoutBackoff(t)
+	s := newFakeServer(t)
+	s.holdNext.Store(true)
+	quotes := make(chan EquityQuote, 10)
+	client := NewEquitiesClient(s.config(), nil, func(q EquityQuote) { quotes <- q })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	started := make(chan error, 1)
+	go func() { started <- client.StartContext(ctx) }()
+	select {
+	case <-s.held:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no handshake to hold")
+	}
+	cancel()
+	select {
+	case err := <-started:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("StartContext = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("StartContext waited for the stalled handshake")
+	}
+
+	// the replacement connects and subscribes, then the stalled handshake completes
+	client.Start()
+	client.JoinMany([]string{"AMD"})
+	receiveJoin(t, s)
+	s.releaseHeld()
+	waitFor(t, "the late handshake to be dropped", func() bool { return s.open.Load() == 1 })
+
+	conn := s.connCarrying("AMD")
+	for i := 0; i < 3; i++ {
+		if err := conn.WriteMessage(websocket.BinaryMessage, quoteMessage(BID, "AMD", 200+float32(i), time.Now())); err != nil {
+			t.Fatalf("send: %v", err)
+		}
+	}
+	for i := 0; i < 3; i++ {
+		select {
+		case <-quotes:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("quotes handled = %d, want 3", i)
+		}
+	}
+	client.Stop()
+	waitFor(t, "every connection to close", func() bool { return s.open.Load() == 0 })
+}
+
+func TestLaterStartReplacesOneStillConnecting(t *testing.T) {
+	// the production backoff keeps the first start sleeping 10s after its rejected dial
+	s := newFakeServer(t)
+	s.rejectDials.Store(1)
+	client := NewEquitiesClient(s.config(), nil, func(EquityQuote) {})
+
+	first := make(chan error, 1)
+	go func() { first <- client.StartContext(context.Background()) }()
+	waitFor(t, "a dial", func() bool { return s.dials.Load() > 0 })
+	if err := client.StartContext(context.Background()); err != nil {
+		t.Fatalf("second StartContext = %v", err)
+	}
+	select {
+	case err := <-first:
+		if !errors.Is(err, ErrStopped) {
+			t.Fatalf("first StartContext = %v, want ErrStopped", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the replaced start kept connecting")
+	}
+	client.JoinMany([]string{"AMD"})
+	receiveJoin(t, s)
+
+	// a running client is not started twice
+	if err := client.StartContext(context.Background()); !errors.Is(err, ErrAlreadyStarted) {
+		t.Fatalf("StartContext while running = %v, want ErrAlreadyStarted", err)
+	}
+	client.Stop()
+	waitFor(t, "every connection to close", func() bool { return s.open.Load() == 0 })
+	if dials := s.dials.Load(); dials != 2 {
+		t.Fatalf("dials = %d, want 2", dials)
+	}
 }
